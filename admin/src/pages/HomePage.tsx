@@ -17,7 +17,7 @@ import {
 } from "@strapi/design-system";
 import { formatDate } from "../utils/date";
 import { getTranslation } from "../utils/getTranslation";
-import { Deployment, GetDeploymentsResponse } from "../types";
+import type { Deployment, GetDeploymentsResponse, PublishEvent } from "../types";
 import { getDeploymentStatusColor } from "../utils/getDeploymentStatusColor";
 import { getDeployErrorDetails } from "../utils/getDeployErrorDetails";
 
@@ -51,6 +51,10 @@ const HomePage = () => {
   const isRestartMode = mode === "restart-service-application";
   const [isLoading, setIsLoading] = useState(false);
   const [message, setMessage] = useState("");
+  const [publishEvents, setPublishEvents] = useState<PublishEvent[]>([]);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+  const [historyError, setHistoryError] = useState(false);
+  const historyRequest = useRef(0);
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [isLoadingDeployments, setIsLoadingDeployments] = useState(true);
   const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null);
@@ -82,6 +86,28 @@ const HomePage = () => {
 
   // Use a ref to store interval id so we can clear it from callbacks
   const pollingRef = useRef<number | null>(null);
+
+  const fetchPublishEvents = useCallback(async () => {
+    const request = ++historyRequest.current;
+    setIsLoadingHistory(true);
+    setHistoryError(false);
+    try {
+      const { data } = await get<{ events: PublishEvent[] }>("/publish-coolify/publish-events");
+      if (request === historyRequest.current) setPublishEvents(data.events);
+    } catch (error) {
+      if (request !== historyRequest.current) return;
+      console.error("Failed to load publish history:", error);
+      setHistoryError(true);
+    } finally {
+      if (request === historyRequest.current) setIsLoadingHistory(false);
+    }
+  }, [get]);
+
+  useEffect(() => {
+    if (!isRestartMode) return;
+    void fetchPublishEvents();
+    return () => { historyRequest.current++; };
+  }, [fetchPublishEvents, isRestartMode]);
 
   const fetchDeployments = useCallback(async () => {
     setIsLoadingDeployments(true);
@@ -185,14 +211,17 @@ const HomePage = () => {
     const action = isRestartMode ? "restart" : "deploy";
 
     try {
-      const response = await post<{ success: boolean; details?: string }>(
+      const response = await post<{ success: boolean; details?: string; historyRecorded?: boolean }>(
         "/publish-coolify/deploy",
       );
 
       if (response.data.success) {
         setMessage(
           "✅ " +
-            formatMessage({ id: getTranslation(`message.${action}.success`) }),
+            formatMessage({ id: getTranslation(`message.${action}.success`) }) +
+            (response.data.historyRecorded === false
+              ? ` ${formatMessage({ id: getTranslation("history.recordError") })}`
+              : ""),
         );
         if (!isRestartMode) setTimeout(() => fetchDeployments(), 2000);
       } else {
@@ -219,6 +248,7 @@ const HomePage = () => {
       );
     } finally {
       setIsLoading(false);
+      if (isRestartMode) void fetchPublishEvents();
     }
   };
 
@@ -294,6 +324,55 @@ const HomePage = () => {
           >
             {message}
           </Typography>
+        )}
+
+        {isRestartMode && (
+          <Box marginTop={8}>
+            <Flex justifyContent="space-between" marginBottom={4}>
+              <Typography variant="beta" tag="h2">
+                {formatMessage({ id: getTranslation("history.title") })}
+              </Typography>
+              <Button variant="secondary" size="S" onClick={fetchPublishEvents}
+                loading={isLoadingHistory} disabled={isLoadingHistory}>
+                {formatMessage({ id: getTranslation("button.refresh") })}
+              </Button>
+            </Flex>
+            <Typography tag="p" textColor="neutral600">
+              {formatMessage({ id: getTranslation("history.description") })}
+            </Typography>
+            <Box marginTop={4}>
+              {historyError ? (
+                <Typography tag="p" role="alert" textColor="danger600">
+                  {formatMessage({ id: getTranslation("history.loadError") })}
+                </Typography>
+              ) : isLoadingHistory ? (
+                <Typography tag="p" role="status">
+                  {formatMessage({ id: getTranslation("deployments.loading") })}
+                </Typography>
+              ) : publishEvents.length === 0 ? (
+                <Typography tag="p">{formatMessage({ id: getTranslation("history.empty") })}</Typography>
+              ) : (
+                <Table colCount={3} rowCount={publishEvents.length}>
+                  <Thead>
+                    <Tr>
+                      <Th>{formatMessage({ id: getTranslation("history.time") })}</Th>
+                      <Th>{formatMessage({ id: getTranslation("history.actor") })}</Th>
+                      <Th>{formatMessage({ id: getTranslation("deployments.table.status") })}</Th>
+                    </Tr>
+                  </Thead>
+                  <Tbody>
+                    {publishEvents.map(({ id, actor, createdAt, outcome }) => (
+                      <Tr key={id}>
+                        <Td>{formatDate(new Date(createdAt))}</Td>
+                        <Td>{actor}</Td>
+                        <Td>{formatMessage({ id: getTranslation(`history.outcome.${outcome}`) })}</Td>
+                      </Tr>
+                    ))}
+                  </Tbody>
+                </Table>
+              )}
+            </Box>
+          </Box>
         )}
 
         <Box marginTop={8} display={mode === "deploy" ? undefined : "none"}>

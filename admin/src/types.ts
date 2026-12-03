@@ -37,3 +37,10 @@ export type GetDeploymentsResponse = {
   count: number;
   deployments: Deployment[];
 };
+
+export interface PublishEvent {
+  id: number;
+  actor: string;
+  outcome: "requested" | "queued" | "failed";
+  createdAt: string;
+}

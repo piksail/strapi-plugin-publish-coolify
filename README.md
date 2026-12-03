@@ -59,6 +59,12 @@ name (for example, `astro`).
 The button calls only
 [`POST /api/v1/services/{uuid}/applications/{app_uuid}/restart`](https://coolify.io/docs/api/endpoints/service-applications/post-restart-service-application-by-service-and-app-uuid).
 
+In restart mode, **Publish History** shows the last 50 requests recorded in the
+Strapi database, including who requested the restart, when, and its outcome.
+**Restart queued** means Coolify accepted the request, not that the frontend
+rebuilt successfully. If the result could not be recorded, the event remains
+**Requested (outcome not recorded)**. Earlier requests are not backfilled.
+
 ## Development
 
 Local development and the release workflow use the Node.js 24 version pinned

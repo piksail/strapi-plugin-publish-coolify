@@ -17,6 +17,14 @@ export default [
   },
   {
     method: "GET",
+    path: "/publish-events",
+    handler: "controller.listPublishEvents",
+    config: {
+      policies: ["admin::isAuthenticatedAdmin"],
+    },
+  },
+  {
+    method: "GET",
     path: "/deployments",
     handler: "controller.listDeployments",
     config: {

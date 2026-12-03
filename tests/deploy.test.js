@@ -41,8 +41,26 @@ function createStrapi(config, onLog = () => {}) {
   const errors = [];
   const warnings = [];
   const info = [];
+  const events = [];
+  const history = {
+    async create({ data }) {
+      const event = { id: events.length + 1, createdAt: new Date().toISOString(), ...data };
+      events.push(event);
+      return event;
+    },
+    async update({ where, data }) {
+      Object.assign(events.find(({ id }) => id === where.id), data);
+    },
+    async findMany({ limit }) {
+      return events.slice().reverse().slice(0, limit);
+    },
+  };
   const strapi = {
     config: { get: () => config },
+    db: { query: (uid) => {
+      assert.equal(uid, "plugin::publish-coolify.publish-event");
+      return history;
+    } },
     log: {
       error: (message) => {
         errors.push(message);
@@ -60,8 +78,10 @@ function createStrapi(config, onLog = () => {}) {
     plugin: () => ({ service: () => service }),
   };
   const service = createService({ strapi });
-  return { strapi, service, errors, warnings, info };
+  return { strapi, service, errors, warnings, info, history };
 }
+
+const adminState = { user: { id: 12, firstname: "Test", lastname: "Editor" } };
 
 const config = {
   coolifyApiUrl: "https://coolify.example/api/v1",
@@ -87,7 +107,7 @@ test("restart mode queues only the configured Compose application, without deplo
   controller.publishMode(settings);
   assert.deepEqual(settings.body, { mode: "restart-service-application" });
 
-  const ctx = {};
+  const ctx = { state: adminState };
   await controller.deploy(ctx);
   assert.equal(ctx.status, 200);
   const { timestamp, ...receipt } = ctx.body;
@@ -128,7 +148,7 @@ test("invalid restart targets or modes fail closed even with a deploy UUID set",
       coolifyAppUuid: config.coolifyAppUuid,
       ...overrides,
     });
-    const ctx = {};
+    const ctx = { state: adminState };
     await createController({ strapi }).deploy(ctx);
     assert.equal(ctx.status, 500);
     assert.equal(ctx.body.success, false);
@@ -136,6 +156,48 @@ test("invalid restart targets or modes fail closed even with a deploy UUID set",
     assert.ok(errors[0].includes(ctx.body.error.message));
   }
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("publish history returns both restart outcomes with the authenticated actor and request time", async (t) => {
+  const replies = [
+    Response.json({ message: "Restart queued" }),
+    Response.json({ message: "Not found" }, { status: 404 }),
+  ];
+  t.mock.method(global, "fetch", async () => replies.shift());
+  const { strapi } = createStrapi(restartConfig);
+  const controller = createController({ strapi });
+
+  await controller.deploy({ state: adminState, request: { body: { actor: "Forged" } } });
+  await controller.deploy({ state: { user: { id: 8, username: "editor" } } });
+  const history = {};
+  await controller.listPublishEvents(history);
+
+  assert.deepEqual(history.body.events.map(({ actor, outcome }) => ({ actor, outcome })), [
+    { actor: "editor", outcome: "failed" },
+    { actor: "Test Editor", outcome: "queued" },
+  ]);
+  assert.ok(history.body.events.every(({ createdAt }) => Number.isFinite(Date.parse(createdAt))));
+});
+
+test("history write failures never turn a queued restart into a failed publish or allow an unrecorded request", async (t) => {
+  const fetch = t.mock.method(global, "fetch", async () => Response.json({ message: "Restart queued" }));
+  const { strapi, history, errors } = createStrapi(restartConfig);
+  const controller = createController({ strapi });
+  t.mock.method(history, "update", async () => { throw new Error("Cannot update history"); });
+  const queued = { state: adminState };
+  await controller.deploy(queued);
+  assert.equal(queued.status, 200);
+  assert.equal(queued.body.historyRecorded, false);
+  assert.match(errors[0], /Could not record queued/);
+  const list = {};
+  await controller.listPublishEvents(list);
+  assert.equal(list.body.events[0].outcome, "requested");
+
+  t.mock.method(history, "create", async () => { throw new Error("Cannot create history"); });
+  const unavailable = { state: adminState };
+  await controller.deploy(unavailable);
+  assert.equal(unavailable.status, 500);
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test("restart errors reach Strapi without falling back to deployment or leaking the token", async (t) => {
@@ -146,14 +208,14 @@ test("restart errors reach Strapi without falling back to deployment or leaking 
   const fetch = t.mock.method(global, "fetch", async () => replies.shift());
   const { strapi, errors, info } = createStrapi(restartConfig);
   const controller = createController({ strapi });
-  const notFound = {};
+  const notFound = { state: adminState };
   await controller.deploy(notFound);
   assert.equal(notFound.status, 404);
   assert.equal(notFound.body.success, false);
   assert.match(notFound.body.error.message, /Not found: \[redacted\]/);
   assert.doesNotMatch(errors[0], /test-token/);
 
-  const malformed = {};
+  const malformed = { state: adminState };
   await controller.deploy(malformed);
   assert.equal(malformed.status, 502);
   assert.equal(malformed.body.success, false);
