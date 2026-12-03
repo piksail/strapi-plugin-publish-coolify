@@ -9,6 +9,18 @@ const controller = ({ strapi }: { strapi: Core.Strapi }) => ({
       .getWelcomeMessage();
   },
 
+  publishMode(ctx) {
+    try {
+      ctx.body = {
+        mode: strapi.plugin("publish-coolify").service("service").getPublishMode(),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      strapi.log.error(`Publish mode configuration error: ${message}`);
+      ctx.internalServerError(message);
+    }
+  },
+
   async deploy(ctx) {
     try {
       const result = await strapi

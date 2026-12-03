@@ -27,9 +27,13 @@ interface SsgConfig {
   coolifyToken?: string;
   coolifyApiUrl?: string;
   coolifyAppUuid?: string;
+  publishMode?: string;
+  coolifyServiceUuid?: string;
+  coolifyServiceAppUuid?: string;
 }
 
-type CoolifyConfig = Required<SsgConfig>;
+type Connection = Required<Pick<SsgConfig, "coolifyApiUrl" | "coolifyToken">>;
+type CoolifyConfig = Connection & { coolifyAppUuid: string };
 
 export interface Deployment {
   id: number;
@@ -72,19 +76,108 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
   const shutdown = new AbortController();
   const trackedDeployments = new Set<string>();
 
-  const getConfig = (): CoolifyConfig => {
-    const { coolifyApiUrl, coolifyAppUuid, coolifyToken } =
-      strapi.config.get<SsgConfig>("plugin::publish-coolify");
+  const getSettings = () =>
+    strapi.config.get<SsgConfig>("plugin::publish-coolify");
 
-    if (!coolifyApiUrl || !coolifyAppUuid || !coolifyToken) {
+  const getPublishMode = () => {
+    const { publishMode = "deploy" } = getSettings();
+    if (
+      publishMode !== "deploy" &&
+      publishMode !== "restart-service-application"
+    ) {
       throw new Error(
-        "Coolify settings not configured. Please set COOLIFY_API_URL, COOLIFY_APP_UUID, and COOLIFY_TOKEN environment variables.",
+        "COOLIFY_PUBLISH_MODE must be deploy or restart-service-application.",
+      );
+    }
+    return publishMode;
+  };
+
+  const getConnection = ({
+    coolifyApiUrl,
+    coolifyToken,
+  }: SsgConfig): Connection => {
+    if (!coolifyApiUrl || !coolifyToken) {
+      throw new Error(
+        "Coolify settings not configured. Please set COOLIFY_API_URL and COOLIFY_TOKEN environment variables.",
       );
     }
     return {
       coolifyApiUrl: coolifyApiUrl.replace(/\/+$/, ""),
-      coolifyAppUuid,
       coolifyToken,
+    };
+  };
+
+  const getConfig = (): CoolifyConfig => {
+    const settings = getSettings();
+    if (!settings.coolifyAppUuid) {
+      throw new Error("Please set the COOLIFY_APP_UUID environment variable.");
+    }
+    return {
+      ...getConnection(settings),
+      coolifyAppUuid: settings.coolifyAppUuid,
+    };
+  };
+
+  const restartServiceApplication = async () => {
+    const settings = getSettings();
+    const serviceUuid = settings.coolifyServiceUuid?.trim();
+    const appUuid = settings.coolifyServiceAppUuid?.trim();
+    const resourceId = /^[a-z0-9][a-z0-9_-]*$/i;
+    if (
+      !serviceUuid ||
+      !resourceId.test(serviceUuid) ||
+      !appUuid ||
+      !resourceId.test(appUuid)
+    ) {
+      throw new Error(
+        "Restart mode requires valid COOLIFY_SERVICE_UUID and COOLIFY_SERVICE_APP_UUID values.",
+      );
+    }
+    const { coolifyApiUrl, coolifyToken } = getConnection(settings);
+    const url = `${coolifyApiUrl}/services/${encodeURIComponent(serviceUuid)}/applications/${encodeURIComponent(appUuid)}/restart`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${coolifyToken}`,
+        Accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+    if (!response.ok) {
+      const details = (await response.text())
+        .split(coolifyToken)
+        .join("[redacted]");
+      throw new HttpError(
+        `Coolify restart request failed: ${details || response.statusText || `HTTP ${response.status}`}`,
+        response.status,
+      );
+    }
+
+    let receipt: unknown;
+    try {
+      receipt = await response.json();
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new HttpError("Coolify returned an invalid restart response", 502);
+    }
+    if (
+      response.status !== 200 ||
+      !isRecord(receipt) ||
+      typeof receipt.message !== "string" ||
+      !receipt.message.trim()
+    ) {
+      throw new HttpError("Coolify returned an invalid restart response", 502);
+    }
+
+    strapi.log.info(
+      `Coolify service ${serviceUuid}, application ${appUuid}: restart queued`,
+    );
+    return {
+      success: true,
+      message: "Restart queued successfully",
+      timestamp: new Date().toISOString(),
     };
   };
 
@@ -201,6 +294,8 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
   };
 
   return {
+    getPublishMode,
+
     stopTrackingDeployments() {
       shutdown.abort();
     },
@@ -210,6 +305,10 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     },
 
     async triggerDeploy() {
+      if (getPublishMode() === "restart-service-application") {
+        return restartServiceApplication();
+      }
+
       const config = getConfig();
       const params = new URLSearchParams({
         uuid: config.coolifyAppUuid,
@@ -281,6 +380,12 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     },
 
     async listDeployments(skip: number = 0, take: number = 10) {
+      if (getPublishMode() !== "deploy") {
+        throw new HttpError(
+          "Deployment history is unavailable in restart mode",
+          409,
+        );
+      }
       const { coolifyApiUrl, coolifyAppUuid, coolifyToken } = getConfig();
 
       try {

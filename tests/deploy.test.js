@@ -69,6 +69,99 @@ const config = {
   coolifyToken: "test-token",
 };
 
+const restartConfig = {
+  coolifyApiUrl: `${config.coolifyApiUrl}/`,
+  coolifyToken: config.coolifyToken,
+  publishMode: "restart-service-application",
+  coolifyServiceUuid: "stack-uuid",
+  coolifyServiceAppUuid: "astro-uuid",
+};
+
+test("restart mode queues only the configured Compose application, without deployment tracking", async (t) => {
+  const fetch = t.mock.method(global, "fetch", async () =>
+    Response.json({ message: "Service application restart request queued." }),
+  );
+  const { strapi, info } = createStrapi(restartConfig);
+  const controller = createController({ strapi });
+  const settings = {};
+  controller.publishMode(settings);
+  assert.deepEqual(settings.body, { mode: "restart-service-application" });
+
+  const ctx = {};
+  await controller.deploy(ctx);
+  assert.equal(ctx.status, 200);
+  const { timestamp, ...receipt } = ctx.body;
+  assert.ok(Number.isFinite(Date.parse(timestamp)));
+  assert.deepEqual(receipt, {
+    success: true,
+    message: "Restart queued successfully",
+  });
+  const history = { query: {} };
+  await controller.listDeployments(history);
+  assert.equal(history.status, 409);
+
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(
+    url,
+    "https://coolify.example/api/v1/services/stack-uuid/applications/astro-uuid/restart",
+  );
+  assert.equal(options.method, "POST");
+  assert.equal(options.redirect, "error");
+  assert.equal(options.headers.Authorization, "Bearer test-token");
+  assert.deepEqual(info, [
+    "Coolify service stack-uuid, application astro-uuid: restart queued",
+  ]);
+});
+
+test("invalid restart targets or modes fail closed even with a deploy UUID set", async (t) => {
+  const fetch = t.mock.method(global, "fetch", async () => {
+    assert.fail("Invalid configuration should not make a Coolify request");
+  });
+  for (const [overrides, message] of [
+    [{ coolifyServiceAppUuid: "" }, /COOLIFY_SERVICE_APP_UUID/],
+    [{ coolifyServiceAppUuid: ".." }, /COOLIFY_SERVICE_APP_UUID/],
+    [{ publishMode: "restart" }, /COOLIFY_PUBLISH_MODE/],
+  ]) {
+    const { strapi, errors } = createStrapi({
+      ...restartConfig,
+      coolifyAppUuid: config.coolifyAppUuid,
+      ...overrides,
+    });
+    const ctx = {};
+    await createController({ strapi }).deploy(ctx);
+    assert.equal(ctx.status, 500);
+    assert.equal(ctx.body.success, false);
+    assert.match(ctx.body.error.message, message);
+    assert.ok(errors[0].includes(ctx.body.error.message));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("restart errors reach Strapi without falling back to deployment or leaking the token", async (t) => {
+  const replies = [
+    Response.json({ message: "Not found: test-token" }, { status: 404 }),
+    Response.json({ deployments: [] }),
+  ];
+  const fetch = t.mock.method(global, "fetch", async () => replies.shift());
+  const { strapi, errors, info } = createStrapi(restartConfig);
+  const controller = createController({ strapi });
+  const notFound = {};
+  await controller.deploy(notFound);
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.body.success, false);
+  assert.match(notFound.body.error.message, /Not found: \[redacted\]/);
+  assert.doesNotMatch(errors[0], /test-token/);
+
+  const malformed = {};
+  await controller.deploy(malformed);
+  assert.equal(malformed.status, 502);
+  assert.equal(malformed.body.success, false);
+  assert.match(malformed.body.error.message, /invalid restart response/);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(info, []);
+});
+
 test(
   "deploy queues with POST and forwards only new visible logs to Strapi",
   { timeout: 1000 },

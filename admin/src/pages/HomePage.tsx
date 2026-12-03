@@ -23,6 +23,8 @@ import { getDeployErrorDetails } from "../utils/getDeployErrorDetails";
 
 const POLL_INTERVAL_MS = 30_000; // 30 seconds; adjust if needed
 
+type PublishMode = "deploy" | "restart-service-application";
+
 const getErrorMessageForStatus = (status?: number) => {
   switch (status) {
     case 401:
@@ -45,6 +47,8 @@ const getErrorMessageForStatus = (status?: number) => {
 const HomePage = () => {
   const { formatMessage } = useIntl();
   const { post, get } = useFetchClient();
+  const [mode, setMode] = useState<PublishMode | null>(null);
+  const isRestartMode = mode === "restart-service-application";
   const [isLoading, setIsLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [deployments, setDeployments] = useState<Deployment[]>([]);
@@ -56,8 +60,25 @@ const HomePage = () => {
   } | null>(null);
 
   useEffect(() => {
-    fetchDeployments();
-  }, []);
+    let active = true;
+    get<{ mode: PublishMode }>("/publish-coolify/publish-mode")
+      .then(({ data }) => {
+        if (active) setMode(data.mode);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        console.error("Failed to load publish mode:", error);
+        const details = getDeployErrorDetails(error);
+        setMessage(
+          "❌ " +
+            formatMessage({ id: getTranslation("message.mode.error") }) +
+            (details ? `: ${details}` : ""),
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [get, formatMessage]);
 
   // Use a ref to store interval id so we can clear it from callbacks
   const pollingRef = useRef<number | null>(null);
@@ -116,6 +137,8 @@ const HomePage = () => {
   }, [get]);
 
   useEffect(() => {
+    if (mode !== "deploy") return;
+
     // start polling when component mounts
     const startPolling = () => {
       if (pollingRef.current == null) {
@@ -153,39 +176,46 @@ const HomePage = () => {
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [fetchDeployments]);
+  }, [fetchDeployments, mode]);
 
   const onClick = async () => {
+    if (!mode) return;
     setIsLoading(true);
     setMessage("");
+    const action = isRestartMode ? "restart" : "deploy";
 
     try {
-      const response = await post("/publish-coolify/deploy");
+      const response = await post<{ success: boolean; details?: string }>(
+        "/publish-coolify/deploy",
+      );
 
       if (response.data.success) {
         setMessage(
           "✅ " +
-            formatMessage({ id: getTranslation("message.deploy.success") }),
+            formatMessage({ id: getTranslation(`message.${action}.success`) }),
         );
-        // Refresh deployments list after triggering deploy
-        setTimeout(() => fetchDeployments(), 2000);
+        if (!isRestartMode) setTimeout(() => fetchDeployments(), 2000);
       } else {
         setMessage(
           "❌ " +
             formatMessage({ id: getTranslation("message.deploy.error") }) +
             ": " +
             (response.data.details ||
-              formatMessage({ id: getTranslation("message.deploy.failed") })),
+              formatMessage({ id: getTranslation(`message.${action}.failed`) })),
         );
       }
     } catch (error) {
-      console.error("Deploy error:", error);
+      console.error("Publish error:", error);
       setMessage(
         "❌ " +
           formatMessage({ id: getTranslation("message.deploy.error") }) +
           ": " +
           (getDeployErrorDetails(error) ||
-            formatMessage({ id: getTranslation("message.deploy.unable") })),
+            formatMessage({
+              id: getTranslation(
+                isRestartMode ? "message.restart.failed" : "message.deploy.unable",
+              ),
+            })),
       );
     } finally {
       setIsLoading(false);
@@ -231,11 +261,15 @@ const HomePage = () => {
             size="L"
             onClick={onClick}
             loading={isLoading}
-            disabled={isLoading}
+            disabled={isLoading || !mode}
             title={
               isLoading
                 ? formatMessage({ id: getTranslation("button.publishing") })
-                : formatMessage({ id: getTranslation("button.publishInfo") })
+                : formatMessage({
+                    id: getTranslation(
+                      isRestartMode ? "button.restartInfo" : "button.publishInfo",
+                    ),
+                  })
             }
           >
             {isLoading
@@ -262,7 +296,7 @@ const HomePage = () => {
           </Typography>
         )}
 
-        <Box marginTop={8}>
+        <Box marginTop={8} display={mode === "deploy" ? undefined : "none"}>
           <Flex
             justifyContent="space-between"
             alignItems="center"

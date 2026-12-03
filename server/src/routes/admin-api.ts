@@ -1,5 +1,13 @@
 export default [
   {
+    method: "GET",
+    path: "/publish-mode",
+    handler: "controller.publishMode",
+    config: {
+      policies: [],
+    },
+  },
+  {
     method: "POST",
     path: "/deploy",
     handler: "controller.deploy",

@@ -1,6 +1,6 @@
 # Strapi Plugin Publish Coolify
 
-A Strapi plugin that integrates with [Coolify](https://coolify.io/) to trigger deployments of your static site generated (SSG) frontend applications directly from your Strapi admin panel.
+A Strapi plugin that integrates with [Coolify](https://coolify.io/) to deploy or restart your static site frontend directly from the Strapi admin panel.
 
 ## Installation
 
@@ -14,12 +14,18 @@ pnpm add @piksail/strapi-plugin-publish-coolify
 
 ### Environment Variables
 
-Add the following environment variables to your `.env` file:
+Both modes use these environment variables:
 
 ```bash
-# Coolify API Configuration
 COOLIFY_TOKEN=your_coolify_api_token
 COOLIFY_API_URL=https://your-coolify-instance.com/api/v1
+```
+
+### Deploy mode (default)
+
+Leave `COOLIFY_PUBLISH_MODE` unset or set it to `deploy` and configure the standalone application UUID:
+
+```bash
 COOLIFY_APP_UUID=your_application_uuid
 ```
 
@@ -32,6 +38,26 @@ The Coolify token needs `deploy` and `read`, plus `read:sensitive` access to
 the application on Coolify versions that restrict access to deployment
 logs. Restrict access to Strapi logs: visible build output may still contain
 sensitive information printed by the build itself.
+
+### Restart one Compose frontend container
+
+Use this mode when the frontend (for example, Astro) regenerates static pages
+from Strapi on startup. It does not pull a new image or redeploy the stack.
+
+```bash
+COOLIFY_PUBLISH_MODE=restart-service-application
+COOLIFY_SERVICE_UUID=your_compose_stack_uuid
+COOLIFY_SERVICE_APP_UUID=your_frontend_service_application_uuid
+```
+
+Use the UUID of the Compose stack and the UUID of the **frontend entry inside
+that stack**.
+To find the frontend UUID, list `GET /api/v1/services/{uuid}/applications`
+with a token that has `read` access, then find the entry by its Compose service
+name (for example, `astro`).
+
+The button calls only
+[`POST /api/v1/services/{uuid}/applications/{app_uuid}/restart`](https://coolify.io/docs/api/endpoints/service-applications/post-restart-service-application-by-service-and-app-uuid).
 
 ## Development
 
