@@ -7,6 +7,7 @@ export default {
     publishMode: process.env.COOLIFY_PUBLISH_MODE ?? "deploy",
     coolifyServiceUuid: process.env.COOLIFY_SERVICE_UUID || "",
     coolifyServiceAppUuid: process.env.COOLIFY_SERVICE_APP_UUID || "",
+    publishMarkerUrl: process.env.PUBLISH_MARKER_URL || "",
   },
   validator() {},
 };

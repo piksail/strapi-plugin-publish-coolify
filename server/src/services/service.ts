@@ -1,9 +1,12 @@
 import type { Core } from "@strapi/strapi";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const LOG_POLL_INTERVAL_MS = 5_000;
 const LOG_POLL_TIMEOUT_MS = 60 * 60_000;
+const MARKER_REQUEST_TIMEOUT_MS = 3_000;
+export const MARKER_WAIT_MS = 5 * 60_000;
 const FINAL_STATUSES = new Set([
   "finished",
   "failed",
@@ -30,6 +33,7 @@ interface SsgConfig {
   publishMode?: string;
   coolifyServiceUuid?: string;
   coolifyServiceAppUuid?: string;
+  publishMarkerUrl?: string;
 }
 
 type Connection = Required<Pick<SsgConfig, "coolifyApiUrl" | "coolifyToken">>;
@@ -78,6 +82,37 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
 
   const getSettings = () =>
     strapi.config.get<SsgConfig>("plugin::publish-coolify");
+
+  const markerUrl = () => {
+    const value = getSettings().publishMarkerUrl?.trim();
+    if (!value) return null;
+    const url = URL.parse(value);
+    if (!url || url.protocol !== "https:" || url.username || url.password) {
+      throw new Error("PUBLISH_MARKER_URL must be an HTTPS URL without embedded credentials");
+    }
+    return url;
+  };
+
+  const readMarker = async (endpoint: URL, signal: AbortSignal) => {
+    const url = new URL(endpoint);
+    url.searchParams.set("_publish_check", randomUUID());
+    const response = await fetch(url, {
+      cache: "no-store",
+      redirect: "manual",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(MARKER_REQUEST_TIMEOUT_MS)]),
+    });
+    if (!response.ok || !response.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
+      await response.body?.cancel();
+      throw new Error(`Marker endpoint did not return JSON (HTTP ${response.status})`);
+    }
+    const marker: unknown = await response.json();
+    if (!isRecord(marker) || typeof marker.buildId !== "string" ||
+      !marker.buildId.trim() || marker.buildId.length > 200) {
+      throw new Error("Marker response has no valid buildId");
+    }
+    return marker.buildId;
+  };
 
   const getPublishMode = () => {
     const { publishMode = "deploy" } = getSettings();
@@ -295,6 +330,35 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
 
   return {
     getPublishMode,
+
+    async capturePublishMarker() {
+      try {
+        const url = markerUrl();
+        if (!url) return { state: "disabled" } as const;
+        const buildId = await readMarker(url, shutdown.signal);
+        return { state: "ready", url, buildId } as const;
+      } catch {
+        strapi.log.warn("Could not read the initial publish marker; build verification is unavailable for this request");
+        return { state: "unavailable" } as const;
+      }
+    },
+
+    async waitForFreshPublishMarker(url: URL, buildId: string) {
+      const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(MARKER_WAIT_MS)]);
+      try {
+        while (!signal.aborted) {
+          await delay(LOG_POLL_INTERVAL_MS, undefined, { signal, ref: false });
+          try {
+            if (await readMarker(url, signal) !== buildId) return true;
+          } catch {
+            // The frontend can be unreachable until the rebuild finishes.
+          }
+        }
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+      return false;
+    },
 
     stopTrackingDeployments() {
       shutdown.abort();

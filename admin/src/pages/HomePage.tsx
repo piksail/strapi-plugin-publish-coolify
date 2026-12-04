@@ -109,6 +109,13 @@ const HomePage = () => {
     return () => { historyRequest.current++; };
   }, [fetchPublishEvents, isRestartMode]);
 
+  const isVerifying = publishEvents.some(({ outcome }) => outcome === "verifying");
+  useEffect(() => {
+    if (!isRestartMode || !isVerifying || isLoadingHistory || historyError) return;
+    const timer = window.setTimeout(fetchPublishEvents, 5000);
+    return () => window.clearTimeout(timer);
+  }, [fetchPublishEvents, historyError, isLoadingHistory, isRestartMode, isVerifying]);
+
   const fetchDeployments = useCallback(async () => {
     setIsLoadingDeployments(true);
     try {
@@ -345,7 +352,7 @@ const HomePage = () => {
                 <Typography tag="p" role="alert" textColor="danger600">
                   {formatMessage({ id: getTranslation("history.loadError") })}
                 </Typography>
-              ) : isLoadingHistory ? (
+              ) : isLoadingHistory && publishEvents.length === 0 ? (
                 <Typography tag="p" role="status">
                   {formatMessage({ id: getTranslation("deployments.loading") })}
                 </Typography>

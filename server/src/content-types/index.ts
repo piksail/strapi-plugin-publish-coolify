@@ -17,7 +17,7 @@ export default {
         actor: { type: "text", required: true },
         outcome: {
           type: "enumeration",
-          enum: ["requested", "queued", "failed"],
+          enum: ["requested", "queued", "failed", "verifying", "fresh-build", "unconfirmed"],
           required: true,
         },
       },

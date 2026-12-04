@@ -65,6 +65,18 @@ Strapi database, including who requested the restart, when, and its outcome.
 rebuilt successfully. If the result could not be recorded, the event remains
 **Requested (outcome not recorded)**. Earlier requests are not backfilled.
 
+For optional build verification in restart mode, set `PUBLISH_MARKER_URL` on
+Strapi to a regular HTTPS URL returning `{"buildId":"unique-build-id"}`. Use a
+new ID only after a successful build, and ensure the endpoint is reachable
+without an interactive login. Strapi never follows redirects and makes no
+marker requests when the setting is blank.
+
+Strapi reads the baseline before requesting the restart, then checks in the
+background for up to five minutes. **New build serving** means the marker
+changed; it does not identify which action caused the build. If the baseline
+was unavailable or the marker did not change, the row shows **New build not
+confirmed**, not a failed restart.
+
 ## Development
 
 Local development and the release workflow use the Node.js 24 version pinned

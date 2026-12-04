@@ -23,15 +23,17 @@ function loadTypeScript(relativePath, requireModule = require) {
   return module.exports;
 }
 
-const createService = loadTypeScript(
+const serviceModule = loadTypeScript(
   "server/src/services/service.ts",
   (name) =>
     name === "node:timers/promises"
       ? { setTimeout: async () => {} }
       : require(name),
-).default;
+);
+const createService = serviceModule.default;
 const createController = loadTypeScript(
   "server/src/controllers/controller.ts",
+  (name) => name === "../services/service" ? serviceModule : require(name),
 ).default;
 const { getDeployErrorDetails } = loadTypeScript(
   "admin/src/utils/getDeployErrorDetails.ts",
@@ -49,7 +51,9 @@ function createStrapi(config, onLog = () => {}) {
       return event;
     },
     async update({ where, data }) {
-      Object.assign(events.find(({ id }) => id === where.id), data);
+      return Object.assign(events.find(({ id }) => id === where.id), data, {
+        updatedAt: new Date().toISOString(),
+      });
     },
     async findMany({ limit }) {
       return events.slice().reverse().slice(0, limit);
@@ -198,6 +202,76 @@ test("history write failures never turn a queued restart into a failed publish o
   await controller.deploy(unavailable);
   assert.equal(unavailable.status, 500);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+const markerUrl = "https://frontend.example/build.json";
+
+test("restart verification reads a baseline before publishing and observes a fresh marker in the background", async (t) => {
+  const { strapi, history } = createStrapi({ ...restartConfig, publishMarkerUrl: markerUrl });
+  const originalUpdate = history.update;
+  const finished = Promise.withResolvers();
+  t.mock.method(history, "update", async (params) => {
+    const result = await originalUpdate(params);
+    if (result.outcome === "fresh-build") finished.resolve();
+    return result;
+  });
+  const unblockFreshMarker = Promise.withResolvers();
+  const checks = [];
+  const fetch = t.mock.method(global, "fetch", async (url, options) => {
+    if (options.method === "POST") {
+      assert.equal(checks.length, 1);
+      return Response.json({ message: "Restart queued" });
+    }
+    assert.equal(options.redirect, "manual");
+    assert.equal(options.cache, "no-store");
+    assert.equal(url.origin + url.pathname, markerUrl);
+    checks.push(url.searchParams.get("_publish_check"));
+    if (checks.length === 2) return new Response(null, { status: 503 });
+    if (checks.length === 4) await unblockFreshMarker.promise;
+    return Response.json({ buildId: checks.length === 4 ? "new" : "old" });
+  });
+  const controller = createController({ strapi });
+  const ctx = { state: adminState };
+  await controller.deploy(ctx);
+  assert.equal(ctx.status, 200);
+  const list = {};
+  await controller.listPublishEvents(list);
+  assert.equal(list.body.events[0].outcome, "verifying");
+
+  unblockFreshMarker.resolve();
+  await finished.promise;
+  await controller.listPublishEvents(list);
+  assert.equal(list.body.events[0].outcome, "fresh-build");
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.equal(new Set(checks).size, 4);
+});
+
+test("a Keycloak redirect prevents verification but does not stop the restart", async (t) => {
+  const fetch = t.mock.method(global, "fetch", async (_url, options) => {
+    if (options.method === "POST") return Response.json({ message: "Restart queued" });
+    assert.equal(options.redirect, "manual");
+    return Response.redirect("https://login.example/");
+  });
+  const { strapi } = createStrapi({ ...restartConfig, publishMarkerUrl: markerUrl });
+  const controller = createController({ strapi });
+  const ctx = { state: adminState };
+  await controller.deploy(ctx);
+  assert.equal(ctx.status, 200);
+  const list = {};
+  await controller.listPublishEvents(list);
+  assert.equal(list.body.events[0].outcome, "unconfirmed");
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("a verification that outlives its deadline is displayed as unconfirmed", async (t) => {
+  const { strapi, history } = createStrapi(restartConfig);
+  t.mock.method(history, "findMany", async () => [{
+    id: 1, actor: "Editor", outcome: "verifying", createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(Date.now() - serviceModule.MARKER_WAIT_MS - 1).toISOString(),
+  }]);
+  const list = {};
+  await createController({ strapi }).listPublishEvents(list);
+  assert.equal(list.body.events[0].outcome, "unconfirmed");
 });
 
 test("restart errors reach Strapi without falling back to deployment or leaking the token", async (t) => {

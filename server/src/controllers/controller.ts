@@ -1,6 +1,8 @@
 import type { Core } from "@strapi/strapi";
+import { MARKER_WAIT_MS } from "../services/service";
 
 const publishEventUid = "plugin::publish-coolify.publish-event";
+type PublishOutcome = "queued" | "failed" | "verifying" | "fresh-build" | "unconfirmed";
 
 type AdminActor = {
   id: number;
@@ -56,9 +58,10 @@ const controller = ({ strapi }: { strapi: Core.Strapi }) => ({
         strapi.log.error(`Could not create publish event: ${String(error)}`);
         throw new Error("Could not save publish request; no restart was sent");
       }
-      const recordOutcome = async (outcome: "queued" | "failed") => {
+      const recordOutcome = async (outcome: PublishOutcome) => {
         try {
-          await history.update({ where: { id }, data: { outcome } });
+          const event = await history.update({ where: { id }, data: { outcome } });
+          if (!event) throw new Error("Publish event not found");
           return true;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -67,11 +70,26 @@ const controller = ({ strapi }: { strapi: Core.Strapi }) => ({
         }
       };
 
+      const marker = await service.capturePublishMarker();
       const result = await service.triggerDeploy().catch(async (error: unknown) => {
         await recordOutcome("failed");
         throw error;
       });
-      const historyRecorded = await recordOutcome("queued");
+      const historyRecorded = await recordOutcome(
+        marker.state === "ready" ? "verifying" :
+          marker.state === "unavailable" ? "unconfirmed" : "queued",
+      );
+      if (historyRecorded && marker.state === "ready") {
+        void service.waitForFreshPublishMarker(marker.url, marker.buildId)
+          .then((fresh: boolean) => {
+            if (!fresh) strapi.log.warn(`No fresh frontend build confirmed for publish event ${id}`);
+            return recordOutcome(fresh ? "fresh-build" : "unconfirmed");
+          })
+          .catch((error: unknown) => {
+            strapi.log.error(`Publish event ${id} verification failed: ${String(error)}`);
+            return recordOutcome("unconfirmed");
+          });
+      }
       ctx.body = historyRecorded ? result : { ...result, historyRecorded };
       ctx.status = 200;
     } catch (err) {
@@ -105,13 +123,15 @@ const controller = ({ strapi }: { strapi: Core.Strapi }) => ({
       }
 
       const events = await strapi.db.query(publishEventUid).findMany({
-        select: ["id", "actor", "outcome", "createdAt"],
+        select: ["id", "actor", "outcome", "createdAt", "updatedAt"],
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         limit: 50,
       });
       ctx.body = {
-        events: events.map(({ id, actor, outcome, createdAt }) => ({
-          id, actor, outcome, createdAt,
+        events: events.map(({ id, actor, outcome, createdAt, updatedAt }) => ({
+          id, actor, createdAt,
+          outcome: outcome === "verifying" && Date.now() >= Date.parse(updatedAt) + MARKER_WAIT_MS
+            ? "unconfirmed" : outcome,
         })),
       };
     } catch (error) {

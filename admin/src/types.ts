@@ -41,6 +41,6 @@ export type GetDeploymentsResponse = {
 export interface PublishEvent {
   id: number;
   actor: string;
-  outcome: "requested" | "queued" | "failed";
+  outcome: "requested" | "queued" | "failed" | "verifying" | "fresh-build" | "unconfirmed";
   createdAt: string;
 }
